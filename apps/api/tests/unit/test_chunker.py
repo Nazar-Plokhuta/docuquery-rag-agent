@@ -4,7 +4,10 @@ Validates:
 - Chunk ID format and sequential ordering.
 - Token-size boundary adherence (no chunk exceeds chunk_size).
 - Overlap correctness between adjacent chunks.
-- Markdown section header capture in metadata.
+- Markdown section header capture in metadata, including parent-heading
+  inheritance at chunk starts.
+- Structure awareness: CRLF normalisation, intact tables and code fences,
+  header-prefixed table splits, and no orphan tail chunks.
 - Graceful handling of empty / sub-threshold documents.
 - Agreement between ``chunk.token_count`` and ``chunk.metadata["token_count"]``.
 - ValueError on invalid overlap configuration.
@@ -107,45 +110,50 @@ class TestChunkSizeBoundary:
 
 
 class TestChunkOverlap:
-    def test_overlap_tokens_shared_between_adjacent_chunks(self) -> None:
-        """Adjacent chunks must share ≈ chunk_overlap tokens at their boundary."""
-        chunk_size = 60
-        chunk_overlap = 12
+    """Overlap applies to cuts inside a block too large for one chunk."""
+
+    @staticmethod
+    def _shared_suffix_tokens(prev: str, nxt: str) -> int:
+        """Token length of the longest suffix of ``prev`` that opens ``nxt``."""
+        for size in range(min(len(prev), len(nxt)), 0, -1):
+            if nxt.startswith(prev[-size:].lstrip()) and prev[-size:].strip():
+                return _token_count(prev[-size:].lstrip())
+        return 0
+
+    @pytest.mark.parametrize(
+        ("chunk_size", "chunk_overlap", "n_words"), [(60, 12, 400), (60, 10, 500)]
+    )
+    def test_adjacent_chunks_share_about_overlap_tokens(
+        self, chunk_size: int, chunk_overlap: int, n_words: int
+    ) -> None:
+        """Each chunk must open with ≈ ``chunk_overlap`` tokens from its predecessor's tail."""
         chunker = TokenSlidingWindowChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-        chunks = chunker.chunk_document("overlap-test", _long_text(400))
+        chunks = chunker.chunk_document("overlap-test", _long_text(n_words))
 
         assert len(chunks) >= 2, "Need at least 2 chunks to verify overlap."
-
-        tokens_0 = _ENC.encode(chunks[0].content)
-        tokens_1 = _ENC.encode(chunks[1].content)
-
-        # The tail of chunk 0 should equal the head of chunk 1 for overlap tokens.
-        tail = tokens_0[-chunk_overlap:]
-        head = tokens_1[:chunk_overlap]
-        shared = sum(a == b for a, b in zip(tail, head, strict=True))
-
-        # Allow ±2 tolerance for tiktoken boundary effects.
-        assert shared >= chunk_overlap - 2, (
-            f"Expected ≥{chunk_overlap - 2} shared tokens, found {shared}."
-        )
-
-    def test_multiple_chunk_overlaps_are_consistent(self) -> None:
-        """Overlap should be consistent across all consecutive chunk pairs."""
-        chunk_size = 60
-        chunk_overlap = 10
-        chunker = TokenSlidingWindowChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-        chunks = chunker.chunk_document("multi-overlap", _long_text(500))
-
         for prev, nxt in zip(chunks, chunks[1:], strict=False):
-            tokens_prev = _ENC.encode(prev.content)
-            tokens_next = _ENC.encode(nxt.content)
-            tail = tokens_prev[-chunk_overlap:]
-            head = tokens_next[:chunk_overlap]
-            shared = sum(a == b for a, b in zip(tail, head, strict=True))
-            assert shared >= chunk_overlap - 2, (
-                f"Inconsistent overlap between {prev.chunk_id} and {nxt.chunk_id}: "
-                f"shared={shared}, expected≥{chunk_overlap - 2}."
+            shared = self._shared_suffix_tokens(prev.content, nxt.content)
+            # Snapping the overlap to a word start may drop one partial word.
+            assert chunk_overlap - 4 <= shared <= chunk_overlap, (
+                f"{prev.chunk_id} -> {nxt.chunk_id}: shared={shared}, overlap={chunk_overlap}."
             )
+
+    def test_no_overlap_across_paragraph_boundaries(self) -> None:
+        """A cut on a paragraph boundary is clean, so no text is repeated."""
+        chunker = _make_chunker(chunk_size=40, chunk_overlap=10)
+        paragraphs = [f"Paragraph {i} " + "filler words here. " * 5 for i in range(6)]
+        chunks = chunker.chunk_document("paras", "\n\n".join(p.strip() for p in paragraphs))
+
+        assert len(chunks) >= 2
+        for chunk in chunks:
+            assert chunk.content.startswith("Paragraph"), chunk.content
+
+    def test_overlap_snaps_to_word_start(self) -> None:
+        """Carried overlap must not open on a word fragment."""
+        chunker = _make_chunker(chunk_size=60, chunk_overlap=10)
+        words = {"Привіт", "світ"}
+        for chunk in chunker.chunk_document("uk", "Привіт світ " * 80):
+            assert chunk.content.split()[0] in words, chunk.content[:20]
 
 
 # ---------------------------------------------------------------------------
@@ -264,3 +272,122 @@ class TestMetadataConsistency:
         chunker = _make_chunker()
         for chunk in chunker.chunk_document(doc_id, _long_text()):
             assert chunk.metadata["document_id"] == doc_id
+
+
+# ---------------------------------------------------------------------------
+# Structure awareness
+# ---------------------------------------------------------------------------
+
+
+_TABLE = "| Plan | Price | Credit |\n|---|---|---|\n| Basic | 10 | 5% |\n| Pro | 50 | 10% |"
+
+
+class TestLineEndingNormalisation:
+    @pytest.mark.parametrize("newline", ["\r\n", "\r"])
+    def test_carriage_returns_never_leak(self, newline: str) -> None:
+        """CRLF and bare CR must not appear in chunk text or section metadata."""
+        text = newline.join(
+            ["## Service Credits", "Credits apply monthly.", "", "## Refunds", "None."]
+        )
+        chunks = _make_chunker(chunk_size=20, chunk_overlap=5).chunk_document("crlf", text)
+
+        assert {c.metadata["section"] for c in chunks} == {"Service Credits", "Refunds"}
+        for chunk in chunks:
+            assert "\r" not in chunk.content
+            assert "\r" not in chunk.metadata["section"]
+
+
+class TestTablePreservation:
+    def test_table_that_fits_is_never_split(self) -> None:
+        """A table that fits in one chunk must land whole in exactly one chunk."""
+        chunker = _make_chunker(chunk_size=60, chunk_overlap=10)
+        lead = "Lead sentence about plans. " * 6
+        text = f"## Pricing\n{lead}\n\n{_TABLE}\n\nTrailing note."
+        chunks = chunker.chunk_document("table", text)
+
+        holders = [c for c in chunks if "| Basic |" in c.content or "| Pro |" in c.content]
+        assert len(holders) == 1
+        assert _TABLE in holders[0].content
+        assert holders[0].metadata["section"] == "Pricing"
+
+    def test_oversized_table_splits_on_rows_with_header_repeated(self) -> None:
+        """Every piece of a split table must restate the header and keep rows whole."""
+        rows = "\n".join(f"| row{i} | value {i} |" for i in range(40))
+        header = "| Key | Value |\n|---|---|"
+        chunker = _make_chunker(chunk_size=60, chunk_overlap=10)
+        chunks = chunker.chunk_document("big-table", f"{header}\n{rows}")
+
+        assert len(chunks) > 1
+        for chunk in chunks:
+            assert chunk.token_count <= 60
+            assert chunk.content.startswith(header)
+            for line in chunk.content.split("\n"):
+                assert line.startswith("|") and line.endswith("|"), line
+
+    def test_fenced_code_with_blank_lines_stays_one_block(self) -> None:
+        """Blank lines inside a code fence must not split it."""
+        code = "```python\ndef a() -> int:\n    return 1\n\n\ndef b() -> int:\n    return 2\n```"
+        text = "Intro paragraph. " * 8 + "\n\n" + code
+        chunks = _make_chunker(chunk_size=60, chunk_overlap=10).chunk_document("code", text)
+
+        assert sum(code in c.content for c in chunks) == 1
+
+
+class TestSectionInheritance:
+    def test_chunk_keeps_parent_heading_of_its_start(self) -> None:
+        """A chunk must never be labelled with a heading that only appears after its body."""
+        chunker = _make_chunker(chunk_size=50, chunk_overlap=10)
+        alpha = "Alpha fact sentence. " * 30
+        beta = "Beta fact sentence. " * 30
+        chunks = chunker.chunk_document("sec", f"## Alpha\n{alpha}\n## Beta\n{beta}")
+
+        for chunk in chunks:
+            if "Alpha fact" in chunk.content:
+                assert chunk.metadata["section"] == "Alpha", chunk.content
+                assert "## Beta" not in chunk.content
+            if "Beta fact" in chunk.content:
+                assert chunk.metadata["section"] == "Beta", chunk.content
+
+    def test_stacked_headings_do_not_form_an_orphan_chunk(self) -> None:
+        """A heading directly followed by a sub-heading must stay with the body."""
+        chunks = _make_chunker().chunk_document("stack", "# Title\n## Intro\nIntro body text.")
+
+        assert len(chunks) == 1
+        assert chunks[0].metadata["section"] == "Intro"
+
+    def test_closing_hash_rule_preserves_csharp_heading(self) -> None:
+        """Only a whitespace-separated closing ``#`` run is stripped from headings."""
+        chunks = _make_chunker().chunk_document("cs", "## Using C#\nBody.\n\n## Notes ##\nMore.")
+
+        assert [c.metadata["section"] for c in chunks] == ["Using C#", "Notes"]
+
+
+class TestOrphanTails:
+    @pytest.mark.parametrize("n_words", [101, 157, 233, 311, 389])
+    def test_run_on_text_has_no_tiny_tail(self, n_words: int) -> None:
+        """Even token splitting must leave no near-empty final chunk."""
+        chunker = _make_chunker(chunk_size=60, chunk_overlap=10)
+        chunks = chunker.chunk_document("tail", _long_text(n_words))
+
+        assert len(chunks) >= 2
+        assert chunks[-1].token_count >= 60 // 8
+
+    def test_tiny_trailing_sentence_is_merged_or_rebalanced(self) -> None:
+        """A one-word trailing sentence must not become a chunk of its own."""
+        chunker = _make_chunker(chunk_size=60, chunk_overlap=0)
+        sentences = " ".join(f"Sentence number {i} is here." for i in range(9))
+        chunks = chunker.chunk_document("tiny", f"{sentences} Done.")
+
+        assert chunks[-1].content != "Done."
+        assert chunks[-1].token_count >= 60 // 8
+        assert all(c.token_count <= 60 for c in chunks)
+
+    def test_orphan_paragraph_pulls_predecessor_paragraph_into_tail(self) -> None:
+        """When the tail cannot merge, trailing blocks of the full predecessor move into it."""
+        alpha = ("Alpha clause covers uptime credits. " * 4).strip()
+        beta = ("Beta clause covers support. " * 3).strip()
+        chunker = _make_chunker(chunk_size=40, chunk_overlap=10)
+        chunks = chunker.chunk_document("rebalance", f"{alpha}\n\n{beta}\n\nDone.")
+
+        assert [c.content for c in chunks] == [alpha, f"{beta}\n\nDone."]
+        assert all(c.token_count <= 40 for c in chunks)

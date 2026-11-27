@@ -20,6 +20,12 @@ import tiktoken
 
 from src.core.models import RetrievalResult
 
+# Sized so that ``top_k`` up to ~15 full 400-token chunks (plus citation headers)
+# reach the model instead of being silently cut at ~6. Long-context chat models
+# (Gemini 2.5 Flash, GPT-4o-mini, Claude) absorb this comfortably alongside the
+# system prompt and completion.
+DEFAULT_MAX_CONTEXT_TOKENS: int = 8000
+
 
 class TokenBudgetManager:
     """Measure and constrain token counts for RAG context assembly.
@@ -58,7 +64,7 @@ class TokenBudgetManager:
     def fit_contexts_to_budget(
         self,
         chunks: Sequence[RetrievalResult],
-        max_context_tokens: int = 2500,
+        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
     ) -> list[RetrievalResult]:
         """Select the highest-scored chunks that collectively fit within the token budget.
 
@@ -74,9 +80,8 @@ class TokenBudgetManager:
         Args:
             chunks: Candidate retrieval results to filter.  May be unsorted.
             max_context_tokens: Upper bound on the combined token count of all
-                selected chunk contents.  Defaults to 2 500 tokens, leaving
-                ample room for the system prompt and completion within a
-                standard 8 k context window.
+                selected chunk contents.  Defaults to
+                ``DEFAULT_MAX_CONTEXT_TOKENS`` (8 000).
 
         Returns:
             Ordered list of ``RetrievalResult`` instances whose combined

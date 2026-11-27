@@ -19,6 +19,7 @@ No I/O, no driver imports, and no business logic belong here.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 # ---------------------------------------------------------------------------
@@ -29,6 +30,55 @@ FALLBACK_REFUSAL_MESSAGE: str = (
     "I am sorry, but the provided documentation does not contain sufficient "
     "information to answer your question."
 )
+
+# Localised variants returned by the retrieval fast path, which refuses before
+# any LLM call and therefore cannot rely on the model to translate the phrase.
+FALLBACK_REFUSAL_MESSAGE_RU: str = (
+    "К сожалению, предоставленная документация не содержит достаточно "
+    "информации, чтобы ответить на ваш вопрос."
+)
+FALLBACK_REFUSAL_MESSAGE_UK: str = (
+    "На жаль, надана документація не містить достатньо інформації, "
+    "щоб відповісти на ваше запитання."
+)
+
+_REFUSAL_MESSAGES: tuple[str, ...] = (
+    FALLBACK_REFUSAL_MESSAGE,
+    FALLBACK_REFUSAL_MESSAGE_RU,
+    FALLBACK_REFUSAL_MESSAGE_UK,
+)
+
+_CYRILLIC_RE: re.Pattern[str] = re.compile(r"[\u0400-\u04FF]")
+# Letters used in Ukrainian but not in Russian, and vice versa. Cyrillic text
+# with neither (short shared-vocabulary queries) defaults to Russian.
+_UKRAINIAN_ONLY_RE: re.Pattern[str] = re.compile(r"[іїєґІЇЄҐ]")
+_RUSSIAN_ONLY_RE: re.Pattern[str] = re.compile(r"[ыэъёЫЭЪЁ]")
+
+
+def localized_fallback_refusal(query: str) -> str:
+    """Return the deterministic refusal phrase in the language of ``query``.
+
+    Detection is a script heuristic, not a language model: any Cyrillic letter
+    selects Russian or Ukrainian (by counting language-exclusive letters);
+    everything else receives the English phrase.
+
+    Args:
+        query: The raw user question.
+
+    Returns:
+        One of the ``FALLBACK_REFUSAL_MESSAGE*`` constants.
+    """
+    if not _CYRILLIC_RE.search(query):
+        return FALLBACK_REFUSAL_MESSAGE
+    ukrainian = len(_UKRAINIAN_ONLY_RE.findall(query))
+    russian = len(_RUSSIAN_ONLY_RE.findall(query))
+    return FALLBACK_REFUSAL_MESSAGE_UK if ukrainian > russian else FALLBACK_REFUSAL_MESSAGE_RU
+
+
+def is_fallback_refusal(answer: str) -> bool:
+    """Return whether ``answer`` contains any variant of the refusal phrase."""
+    return any(message in answer for message in _REFUSAL_MESSAGES)
+
 
 # ---------------------------------------------------------------------------
 # System prompt template
@@ -46,15 +96,22 @@ Follow these rules:
    paraphrasing and combining facts from several chunks is expected; adding facts
    that no chunk states is forbidden.
 
-3. Answer whenever the context contains information that addresses the question,
+3. Users rarely use the documents' terminology. Treat synonyms, colloquial phrasing
+   and everyday descriptions as referring to the matching concept in the context
+   (for example, "a refund" or "money back for downtime" refers to what a contract
+   calls a "service credit"). Name the document's own term in the answer so the
+   mapping is visible. Bridging wording is allowed; bridging facts is not: never
+   supply amounts, conditions, deadlines or rules that the context does not state.
+
+4. Answer whenever the context contains information that addresses the question,
    even if it is only partial. State clearly which part of the question the context
    does not cover instead of refusing the whole question.
 
-4. Only when the context contains nothing relevant to the question, output EXACTLY the
+5. Only when the context contains nothing relevant to the question, output EXACTLY the
    following phrase and nothing else:
    {FALLBACK_REFUSAL_MESSAGE}
 
-5. After every factual claim, append the citation of the chunk it came from, copied
+6. After every factual claim, append the citation of the chunk it came from, copied
    verbatim from that chunk's header line, in this format:
    [Source: <source>, Section: <section>]
    Never cite a chunk that does not support the claim."""

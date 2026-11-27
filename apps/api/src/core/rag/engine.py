@@ -31,7 +31,13 @@ from src.core.exceptions import StorageError
 from src.core.interfaces import AuditRepositoryInterface, VectorStoreInterface
 from src.core.llm import embed_texts, provider_credentials, translate_litellm_errors
 from src.core.models import Citation, RAGResult, RetrievalResult, TelemetryRecord
-from src.core.rag.prompts import FALLBACK_REFUSAL_MESSAGE, build_rag_prompt, format_context_block
+from src.core.rag.prompts import (
+    FALLBACK_REFUSAL_MESSAGE,
+    build_rag_prompt,
+    format_context_block,
+    is_fallback_refusal,
+    localized_fallback_refusal,
+)
 from src.core.rag.token_counter import TokenBudgetManager
 
 logger = logging.getLogger(__name__)
@@ -286,7 +292,9 @@ class RAGEngine:
 
         if not filtered_chunks:
             # Fast-path refusal: no evidence context survives the threshold.
-            # Log telemetry with zero tokens and return the deterministic refusal phrase.
+            # Log telemetry with zero tokens and return the deterministic refusal
+            # phrase in the query's language (no LLM is available to translate it).
+            refusal = localized_fallback_refusal(query_text)
             latency_ms = (time.perf_counter() - start_time) * 1000.0
             logger.info(
                 "RAG query produced no qualifying chunks — returning fallback refusal. "
@@ -296,7 +304,7 @@ class RAGEngine:
             )
             await self._log_telemetry(
                 query_text=query_text,
-                response_text=FALLBACK_REFUSAL_MESSAGE,
+                response_text=refusal,
                 latency_ms=latency_ms,
                 prompt_tokens=0,
                 completion_tokens=0,
@@ -304,7 +312,7 @@ class RAGEngine:
             )
             return RAGResult(
                 query=query_text,
-                answer=FALLBACK_REFUSAL_MESSAGE,
+                answer=refusal,
                 citations=[],
                 latency_ms=latency_ms,
                 prompt_tokens=0,
@@ -335,9 +343,7 @@ class RAGEngine:
         # A refusal answer must never carry source attributions — the LLM was
         # unable (or instructed) to ground its response in the retrieved context,
         # so attaching citations would imply false provenance.
-        citations = (
-            [] if FALLBACK_REFUSAL_MESSAGE in answer else self._extract_citations(budgeted_chunks)
-        )
+        citations = [] if is_fallback_refusal(answer) else self._extract_citations(budgeted_chunks)
 
         await self._log_telemetry(
             query_text=query_text,
@@ -394,7 +400,8 @@ class RAGEngine:
 
         Yields:
             Individual token delta strings from the LLM completion stream.
-            Yields exactly ``FALLBACK_REFUSAL_MESSAGE`` and returns immediately
+            Yields exactly the query-language variant of the fallback refusal
+            phrase (see ``localized_fallback_refusal``) and returns immediately
             if no chunks survive threshold filtering.
 
         Raises:
@@ -412,10 +419,11 @@ class RAGEngine:
                 query_text,
                 score_threshold,
             )
-            yield FALLBACK_REFUSAL_MESSAGE
+            refusal = localized_fallback_refusal(query_text)
+            yield refusal
             await self._log_stream_telemetry(
                 query_text=query_text,
-                response_text=FALLBACK_REFUSAL_MESSAGE,
+                response_text=refusal,
                 latency_ms=(time.perf_counter() - start_time) * 1000.0,
                 prompt_tokens=0,
                 completion_tokens=0,

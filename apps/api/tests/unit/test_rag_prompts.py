@@ -11,7 +11,17 @@ Verifies:
 
 from __future__ import annotations
 
-from src.core.rag.prompts import FALLBACK_REFUSAL_MESSAGE, build_rag_prompt, format_context_block
+import pytest
+
+from src.core.rag.prompts import (
+    FALLBACK_REFUSAL_MESSAGE,
+    FALLBACK_REFUSAL_MESSAGE_RU,
+    FALLBACK_REFUSAL_MESSAGE_UK,
+    build_rag_prompt,
+    format_context_block,
+    is_fallback_refusal,
+    localized_fallback_refusal,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -185,3 +195,42 @@ class TestFormatContextBlock:
         assert "different languages" in system
         assert "language of the question" in system
         assert "partial" in system
+
+
+# ---------------------------------------------------------------------------
+# Synonym bridging and localised refusal
+# ---------------------------------------------------------------------------
+
+
+class TestSynonymBridging:
+    def test_system_prompt_allows_synonym_bridging_but_not_new_facts(self) -> None:
+        """The prompt must map colloquial terms to document terms without adding facts."""
+        system = build_rag_prompt(_QUERY, _CONTEXTS)[0]["content"]
+        assert "synonyms" in system
+        assert "service credit" in system
+        assert "bridging facts is not" in system
+
+
+class TestLocalizedFallbackRefusal:
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("What is the refund policy?", FALLBACK_REFUSAL_MESSAGE),
+            ("Какая политика возврата средств?", FALLBACK_REFUSAL_MESSAGE_RU),
+            ("Яка політика повернення коштів?", FALLBACK_REFUSAL_MESSAGE_UK),
+            ("SLA для сервиса", FALLBACK_REFUSAL_MESSAGE_RU),
+            ("Чи є компенсація за простій SLA?", FALLBACK_REFUSAL_MESSAGE_UK),
+        ],
+    )
+    def test_refusal_follows_query_script(self, query: str, expected: str) -> None:
+        assert localized_fallback_refusal(query) == expected
+
+    @pytest.mark.parametrize(
+        "message",
+        [FALLBACK_REFUSAL_MESSAGE, FALLBACK_REFUSAL_MESSAGE_RU, FALLBACK_REFUSAL_MESSAGE_UK],
+    )
+    def test_every_variant_is_recognised_as_refusal(self, message: str) -> None:
+        assert is_fallback_refusal(f"  {message}  ")
+
+    def test_grounded_answer_is_not_a_refusal(self) -> None:
+        assert not is_fallback_refusal("Credits are 10%. [Source: sla, Section: Credits]")

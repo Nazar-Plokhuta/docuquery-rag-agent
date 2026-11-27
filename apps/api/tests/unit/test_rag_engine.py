@@ -28,7 +28,11 @@ from src.core.exceptions import (
 )
 from src.core.models import Citation, DocumentChunk, RAGResult, RetrievalResult, TelemetryRecord
 from src.core.rag.engine import DEFAULT_SCORE_THRESHOLD, DEFAULT_TOP_K, RAGEngine
-from src.core.rag.prompts import FALLBACK_REFUSAL_MESSAGE
+from src.core.rag.prompts import (
+    FALLBACK_REFUSAL_MESSAGE,
+    FALLBACK_REFUSAL_MESSAGE_RU,
+    FALLBACK_REFUSAL_MESSAGE_UK,
+)
 from src.core.rag.token_counter import TokenBudgetManager
 
 # ---------------------------------------------------------------------------
@@ -190,6 +194,45 @@ class TestRAGEngineQuery:
         assert result.total_tokens == 0
         # The LLM completion endpoint must never be called on the fast path.
         litellm_mocks.acompletion.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("Какой SLA у сервиса?", FALLBACK_REFUSAL_MESSAGE_RU),
+            ("Який SLA у сервісу?", FALLBACK_REFUSAL_MESSAGE_UK),
+        ],
+    )
+    async def test_fast_path_refusal_is_localized_for_cyrillic_queries(
+        self, litellm_mocks: LiteLLMMocks, query: str, expected: str
+    ) -> None:
+        """The fast-path refusal and its audit record must follow the query's language."""
+        engine, mock_vs, mock_ar, _ = _build_engine()
+        mock_vs.similarity_search = AsyncMock(return_value=[])
+        mock_ar.log_query = AsyncMock()
+
+        result = await engine.query(query, score_threshold=0.3)
+
+        assert result.answer == expected
+        assert result.citations == []
+        assert mock_ar.log_query.call_args[0][0].response_text == expected
+        litellm_mocks.acompletion.assert_not_called()
+
+    async def test_localized_llm_refusal_carries_no_citations(
+        self, litellm_mocks: LiteLLMMocks
+    ) -> None:
+        """A translated refusal from the model must not be decorated with citations."""
+        engine, mock_vs, mock_ar, mock_tb = _build_engine()
+        retrieval_result = _make_retrieval_result(score=0.9)
+        mock_vs.similarity_search = AsyncMock(return_value=[retrieval_result])
+        mock_tb.fit_contexts_to_budget.return_value = [retrieval_result]
+        mock_ar.log_query = AsyncMock()
+        litellm_mocks.acompletion.return_value = _make_mock_completion_response(
+            content=FALLBACK_REFUSAL_MESSAGE_RU
+        )
+
+        result = await engine.query("Какой SLA у сервиса?")
+
+        assert result.citations == []
 
     async def test_below_threshold_logs_telemetry_with_zero_tokens(
         self, litellm_mocks: LiteLLMMocks
@@ -404,6 +447,16 @@ class TestRAGEngineStream:
             tokens.append(token)
 
         assert tokens == [FALLBACK_REFUSAL_MESSAGE]
+        litellm_mocks.acompletion.assert_not_called()
+
+    async def test_stream_fast_path_refusal_is_localized(self, litellm_mocks: LiteLLMMocks) -> None:
+        """A Ukrainian query must stream the Ukrainian refusal without an LLM call."""
+        engine, mock_vs, _, _ = _build_engine()
+        mock_vs.similarity_search = AsyncMock(return_value=[])
+
+        tokens = [token async for token in engine.stream_query("Чи є знижки?", score_threshold=0.3)]
+
+        assert tokens == [FALLBACK_REFUSAL_MESSAGE_UK]
         litellm_mocks.acompletion.assert_not_called()
 
     async def test_stream_query_yields_tokens_sequentially(

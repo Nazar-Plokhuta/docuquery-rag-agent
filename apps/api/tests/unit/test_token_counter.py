@@ -12,7 +12,7 @@ from __future__ import annotations
 import tiktoken
 
 from src.core.models import DocumentChunk, RetrievalResult
-from src.core.rag.token_counter import TokenBudgetManager
+from src.core.rag.token_counter import DEFAULT_MAX_CONTEXT_TOKENS, TokenBudgetManager
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -162,3 +162,17 @@ class TestFitContextsToBudget:
         chunks = [_make_chunk("doc-a", "any content", chunk_index=0, score=0.9)]
         result = manager.fit_contexts_to_budget(chunks, max_context_tokens=0)
         assert result == []
+
+
+class TestDefaultBudget:
+    def test_default_budget_admits_fifteen_full_chunks(self) -> None:
+        """The default budget must deliver top_k=15 chunks of ~400 tokens untruncated."""
+        manager = TokenBudgetManager()
+        content = " ".join(["token"] * 400)
+        assert manager.count_tokens(content) == 400
+        chunks = [
+            _make_chunk("doc", content, chunk_index=i, score=0.9 - i / 100) for i in range(15)
+        ]
+
+        assert DEFAULT_MAX_CONTEXT_TOKENS == 8000
+        assert len(manager.fit_contexts_to_budget(chunks)) == 15
